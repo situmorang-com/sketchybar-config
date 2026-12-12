@@ -11,8 +11,11 @@
 // sleep, and starts it again on wake once the display layout has stopped
 // changing. The new process loads while the lock screen is still up, and never
 // sees a wake to rebuild for. watchdog.sh stays as the backstop for anything
-// this misses (a wake that came without a sleep notification, a monitor
-// replugged while awake).
+// this misses (a wake that came without a sleep notification).
+//
+// It also restarts a bar whose display list no longer matches the real screens
+// (a monitor that came back after the bar started, or was replugged while
+// awake); see "Display reconcile" below. `sleep_guard check` prints both lists.
 //
 // It only restarts a service it stopped itself (marker file), so
 // `brew services stop sketchybar` is respected.
@@ -153,6 +156,107 @@ func unparkWhenSettled(_ reason: String) {
     queue.asyncAfter(deadline: .now() + pollInterval, execute: tick)
 }
 
+// --- Display reconcile -------------------------------------------------------
+// A bar started before every screen is back keeps the layout it saw at start:
+// 2026-12-13 03:32 the guard started it 1.6s after wake, the Mi Monitor and the
+// built-in's final resolution arrived later, and sketchybar went on drawing for
+// one 2048x1330 screen that no longer existed. It still answered --query, so
+// watchdog.sh saw nothing wrong; the bar was missing until restarted by hand.
+// So after any display change (and every reconcileInterval as a backstop),
+// once the layout has held still, compare sketchybar's own display list with
+// the real one and start a fresh bar if they differ.
+
+let reconcileSettle: TimeInterval = 3
+let reconcileMaxWait: TimeInterval = 30
+let reconcileInterval: TimeInterval = 30
+let restartWindow: TimeInterval = 600   // at most maxRestarts in this window,
+let maxRestarts = 3                     // so a bar that can't agree never loops
+var reconcileGeneration = 0
+var reconcileRestarts: [Date] = []
+
+// sketchybar's display list in displayLayout()'s format, or nil if it gave no
+// usable answer (starting, wedged: watchdog.sh's business, not ours).
+func sketchybarLayout() -> String? {
+    let task = Process()
+    task.executableURL = URL(fileURLWithPath: "/opt/homebrew/bin/sketchybar")
+    task.arguments = ["--query", "displays"]
+    let out = Pipe()
+    task.standardOutput = out
+    task.standardError = FileHandle.nullDevice
+    do { try task.run() } catch { return nil }
+    let killer = DispatchWorkItem { if task.isRunning { task.terminate() } }
+    DispatchQueue.global().asyncAfter(deadline: .now() + 3, execute: killer)
+    let data = out.fileHandleForReading.readDataToEndOfFile()
+    task.waitUntilExit()
+    killer.cancel()
+    guard task.terminationStatus == 0,
+          let list = try? JSONSerialization.jsonObject(with: data) as? [[String: Any]],
+          !list.isEmpty else { return nil }
+    var parts: [(UInt32, String)] = []
+    for d in list {
+        guard let id = (d["DirectDisplayID"] as? NSNumber)?.uint32Value,
+              let f = d["frame"] as? [String: Any],
+              let x = (f["x"] as? NSNumber)?.doubleValue, let y = (f["y"] as? NSNumber)?.doubleValue,
+              let w = (f["w"] as? NSNumber)?.doubleValue, let h = (f["h"] as? NSNumber)?.doubleValue
+        else { return nil }
+        parts.append((id, "\(id):\(Int(x)),\(Int(y)),\(Int(w))x\(Int(h))"))
+    }
+    return parts.sorted { $0.0 < $1.0 }.map { $0.1 }.joined(separator: ";")
+}
+
+func recentlyRestarted(_ seconds: TimeInterval) -> Bool {
+    guard let attrs = try? FileManager.default.attributesOfItem(atPath: guardStamp),
+          let modified = attrs[.modificationDate] as? Date else { return false }
+    return Date().timeIntervalSince(modified) < seconds
+}
+
+// Compares the bar with the screens; a mismatch must still be there
+// confirmDelay later (sketchybar may be mid-way through its own redraw) before
+// the bar is restarted.
+let confirmDelay: TimeInterval = 5
+func reconcile(_ reason: String, confirmed: Bool = false) {
+    guard !FileManager.default.fileExists(atPath: marker),  // parked: start() handles it
+          screensAwake(), serviceLoaded(),
+          !recentlyRestarted(30),                            // a fresh bar is still loading
+          let seen = sketchybarLayout() else { return }
+    let real = displayLayout()
+    guard seen != real, real != "error" else { return }
+    guard confirmed else {
+        queue.asyncAfter(deadline: .now() + confirmDelay) { reconcile(reason, confirmed: true) }
+        return
+    }
+    let now = Date()
+    reconcileRestarts = reconcileRestarts.filter { now.timeIntervalSince($0) < restartWindow }
+    guard reconcileRestarts.count < maxRestarts else { return }
+    reconcileRestarts.append(now)
+    touchStamp()
+    let (status, out) = launchctl(["kickstart", "-k", service])
+    log("\(reason): bar saw [\(seen)] but screens are [\(real)]; restarted sketchybar"
+        + (status == 0 ? "" : " (kickstart \(status): \(out.trimmingCharacters(in: .whitespacesAndNewlines)))"))
+}
+
+// After a display change, wait for the layout to hold still, then reconcile.
+func reconcileWhenSettled(_ reason: String) {
+    reconcileGeneration += 1
+    let myGeneration = reconcileGeneration
+    let began = Date()
+    var layout = displayLayout()
+    var stableSince = Date()
+    func tick() {
+        guard myGeneration == reconcileGeneration else { return }  // a newer change took over
+        let now = Date()
+        let current = displayLayout()
+        if current != layout { layout = current; stableSince = now }
+        if now.timeIntervalSince(stableSince) >= reconcileSettle
+            || now.timeIntervalSince(began) >= reconcileMaxWait {
+            reconcile(reason)
+        } else {
+            queue.asyncAfter(deadline: .now() + pollInterval, execute: tick)
+        }
+    }
+    queue.asyncAfter(deadline: .now() + pollInterval, execute: tick)
+}
+
 try? FileManager.default.createDirectory(atPath: stateDir, withIntermediateDirectories: true)
 
 // One-shot modes for testing.
@@ -160,7 +264,11 @@ if CommandLine.arguments.count > 1 {
     switch CommandLine.arguments[1] {
     case "park": park("manual"); exit(0)
     case "unpark": start("manual"); exit(0)
-    default: print("usage: sleep_guard [park|unpark]"); exit(2)
+    case "check":
+        print("screens:    \(displayLayout())")
+        print("sketchybar: \(sketchybarLayout() ?? "no answer")")
+        exit(0)
+    default: print("usage: sleep_guard [park|unpark|check]"); exit(2)
     }
 }
 
@@ -188,5 +296,18 @@ for (name, reason) in wakes {
 
 // Restarted (crash, reinstall) while sketchybar was parked: bring it back.
 queue.async { unparkWhenSettled("guard started") }
+
+// Screens added, removed, moved or resized while awake (and the late arrivals
+// after a wake): check the bar once the layout settles.
+CGDisplayRegisterReconfigurationCallback({ _, flags, _ in
+    guard !flags.contains(.beginConfigurationFlag) else { return }
+    queue.async { reconcileWhenSettled("display change") }
+}, nil)
+
+// Backstop for a change no callback reported.
+let reconcileTimer = DispatchSource.makeTimerSource(queue: queue)
+reconcileTimer.schedule(deadline: .now() + reconcileInterval, repeating: reconcileInterval)
+reconcileTimer.setEventHandler { reconcile("periodic check") }
+reconcileTimer.resume()
 
 RunLoop.main.run()
