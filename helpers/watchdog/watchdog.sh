@@ -35,7 +35,10 @@ GUARD_FILE="${TMP%/}/sketchybar_wake_restart.stamp"
 LOG_DIR="$HOME/.local/state/sketchybar"
 LOG="$LOG_DIR/sketchybar.log"
 
-mkdir -p "$LOG_DIR"
+SAMPLE_DIR="$LOG_DIR/freezes"
+MAX_SAMPLES=60
+
+mkdir -p "$LOG_DIR" "$SAMPLE_DIR"
 log() { printf '%s [watchdog] %s\n' "$(date '+%Y-%m-%d %H:%M:%S')" "$*" >> "$LOG"; }
 
 service_pid() {
@@ -84,8 +87,13 @@ while :; do
     continue
   fi
 
-  log "pid $pid gave no answer to $fails probes in a row; restarting"
   touch "$GUARD_FILE"
+  # Record where the main thread is stuck before killing it: without this every
+  # freeze is a guess. ~2s of sampling; keeps the newest MAX_SAMPLES.
+  sample_file="$SAMPLE_DIR/freeze-$(date '+%Y%m%d-%H%M%S')-$pid.txt"
+  /usr/bin/sample "$pid" 2 -mayDie -file "$sample_file" >/dev/null 2>&1 || sample_file="(sample failed)"
+  ls -1t "$SAMPLE_DIR"/freeze-*.txt 2>/dev/null | tail -n +$((MAX_SAMPLES + 1)) | while IFS= read -r old; do rm -f "$old"; done
+  log "pid $pid gave no answer to $fails probes in a row; restarting (stack: $sample_file)"
   # SIGKILL: a wedged main thread never gets to handle a polite signal. The
   # service has KeepAlive, and kickstart covers the case where launchd waits.
   kill -9 "$pid" 2>/dev/null

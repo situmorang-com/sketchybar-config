@@ -23,16 +23,32 @@ fi
 cellar=/opt/homebrew/Cellar/sketchybar/$installed/bin
 [[ -x "$cellar/sketchybar" ]] || { echo "no binary at $cellar/sketchybar" >&2; exit 1; }
 
-# brew fetch downloads the source tarball into its cache and verifies the
-# formula's checksum, so nothing here trusts the archive blindly.
-brew fetch -s "$formula" >/dev/null
-tarball=$(brew --cache -s "$formula")
-
 work=$(mktemp -d)
 trap 'rm -rf "$work"' EXIT
-tar -xzf "$tarball" -C "$work"
-src=$work/SketchyBar-$installed
-[[ -d "$src" ]] || { echo "unexpected tarball layout in $tarball" >&2; exit 1; }
+
+# UPSTREAM_COMMIT, when present, pins a commit of upstream master to build
+# instead of the release: fixes merged after a release reach us without waiting
+# for the next one. git checks every object against the commit hash, so the
+# pinned hash is what vouches for the source. Delete the file to go back to the
+# release tarball.
+pin_file=$here/UPSTREAM_COMMIT
+if [[ -f "$pin_file" ]]; then
+  commit=$(grep -Eo '^[0-9a-f]{40}' "$pin_file" | head -1)
+  [[ -n "$commit" ]] || { echo "no 40-character commit hash in $pin_file" >&2; exit 1; }
+  src=$work/SketchyBar
+  git clone -q https://github.com/FelixKratz/SketchyBar.git "$src"
+  git -C "$src" -c advice.detachedHead=false checkout -q "$commit"
+  label="$installed + upstream ${commit:0:7}"
+else
+  # brew fetch downloads the source tarball into its cache and verifies the
+  # formula's checksum, so nothing here trusts the archive blindly.
+  brew fetch -s "$formula" >/dev/null
+  tarball=$(brew --cache -s "$formula")
+  tar -xzf "$tarball" -C "$work"
+  src=$work/SketchyBar-$installed
+  [[ -d "$src" ]] || { echo "unexpected tarball layout in $tarball" >&2; exit 1; }
+  label=$installed
+fi
 
 for p in "$here"/*.patch; do
   echo "applying $(basename "$p")"
@@ -62,4 +78,4 @@ plist=$HOME/Library/LaunchAgents/sh.brew.sketchybar.plist
 if ! launchctl kickstart -k "$service" 2>/dev/null; then
   launchctl bootstrap "gui/$(id -u)" "$plist"
 fi
-echo "installed patched sketchybar $installed and restarted the service"
+echo "installed patched sketchybar $label and restarted the service"

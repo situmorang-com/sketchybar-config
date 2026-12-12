@@ -36,6 +36,16 @@ up a directory, remove `pr892-menubar-reveal.patch`, set `topmost = "on"` and
 restore the `menubar_hotcorner` launch in `bar.lua` (see git history), and
 re-run `build.sh`.
 
+## UPSTREAM_COMMIT
+
+When this file exists, `build.sh` builds that exact commit of upstream master
+instead of the release tarball, then applies the patches. Pinned 2026-12-13 to
+`4d9cd1e` (master of 2026-11-21): eight fixes after v2.24.1 that no release
+carries yet, among them #875 (a use-after-free when bar windows are redrawn
+after a resize, reproduced on v2.24.1). The commit hash vouches for the source:
+git checks every object against it. Delete the file to build the release again;
+once a release contains #875 and #892, delete it together with the #892 patch.
+
 ## Rebuild
 
 ```bash
