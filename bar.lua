@@ -1,8 +1,14 @@
 local colors = require("colors")
 
+-- aerospace/bar-toggle.sh (alt-shift-m) hides the bar by creating this file,
+-- so a restart keeps it hidden and in step with AeroSpace's gaps.
+local hidden_flag = io.open(os.getenv("HOME") .. "/.local/state/sketchybar-hidden")
+if hidden_flag then hidden_flag:close() end
+
 -- Equivalent to the --bar domain
 sbar.bar({
   height = 30,
+  hidden = hidden_flag and "on" or "off",
   color = colors.transparent,
   border_color = colors.transparent,
   blur_radius = 0,
