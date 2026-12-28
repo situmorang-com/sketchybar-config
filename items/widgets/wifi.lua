@@ -58,6 +58,9 @@ local wifi_down = sbar.add("item", "widgets.wifi2", {
 local wifi = sbar.add("item", "widgets.wifi.padding", {
   position = "right",
   label = { drawing = false },
+  -- wifi_change fires before macOS has settled on the new network, so that
+  -- first read can still be the old one; this check corrects the icon.
+  update_freq = 5,
 })
 
 -- Background around the item
@@ -104,12 +107,17 @@ wifi_up:subscribe("network_update", function(env)
   })
 end)
 
-wifi:subscribe({"wifi_change", "system_woke"}, function(env)
-  sbar.exec("ipconfig getifaddr en0", function(ip)
-    local connected = not (ip == "")
+wifi:subscribe({"routine", "wifi_change", "system_woke"}, function(env)
+  -- macOS marks a phone's Personal Hotspot as an "expensive" network; show
+  -- the hotspot symbol then, like the menu bar does.
+  sbar.exec([[ip=$(ipconfig getifaddr en0); echo "$ip"
+    ipconfig getsummary en0 | grep -q "IsExpensive : TRUE" && echo hotspot]], function(out)
+    local connected = out:match("%d+%.%d+%.%d+%.%d+") ~= nil
+    local hotspot = connected and out:find("hotspot") ~= nil
     wifi:set({
       icon = {
-        string = connected and icons.wifi.connected or icons.wifi.disconnected,
+        string = hotspot and icons.wifi.hotspot
+          or (connected and icons.wifi.connected or icons.wifi.disconnected),
         color = connected and colors.white or colors.red,
       },
     })

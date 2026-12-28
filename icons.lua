@@ -34,6 +34,7 @@ local icons = {
       connected = "􀙇",
       disconnected = "􀙈",
       router = "􁓤",
+      hotspot = "􀉤",
     },
     media = {
       back = "􀊊",
@@ -75,7 +76,8 @@ local icons = {
       download = "",
       connected = "󰖩",
       disconnected = "󰖪",
-      router = "Missing Icon"
+      router = "Missing Icon",
+      hotspot = "󰖩",
     },
     media = {
       back = "",
